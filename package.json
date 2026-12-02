@@ -33,6 +33,7 @@
     "dist",
     "tsconfig.json",
     "tsconfig.cli.json",
+    "tsconfig.emit.json",
     "skills"
   ],
   "pi": {
@@ -43,6 +44,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.cli.json",
+    "prepare": "tsc -p tsconfig.emit.json",
     "prepack": "tsc -p tsconfig.cli.json",
     "test:cli": "tsc -p tsconfig.cli.json && node --import tsx --test test/cli.test.ts",
     "check": "tsc -p tsconfig.json --noEmit",

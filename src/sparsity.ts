@@ -9,7 +9,7 @@ import { RELATION_METHODS, rubyAdapter } from "./adapters/ruby.ts";
 import { entryKey, entryRegistry, readExceptionsApps, type Entry, type EntryRoute } from "./adapters/ruby-entries.ts";
 import { readRoutes } from "./adapters/ruby-routes.ts";
 import { conventionalRenderers, inTemplateFolder, renderedName, renderPatterns, rubyInTemplate, templateName, viewsFolder, type TemplateName } from "./adapters/ruby-views.ts";
-import { tsAdapter, TsPrograms } from "./adapters/ts.ts";
+import { TsAdapter, tsAdapter, tsPrepareBudgetMs, TsPrograms } from "./adapters/ts.ts";
 import { packageEntries, type PackageEntries, type PackageEntry } from "./adapters/package-entries.ts";
 import { isCodeEntry, type CodeDoor, type CodeEntry, type WayIn } from "./adapters/js-entries.ts";
 import { scriptFiles, scriptLanguage, shebangLanguage, type ScriptEntry } from "./scripts.ts";
@@ -113,6 +113,10 @@ export interface SparsityOptions {
   indexCacheDir?: string;
   metricsLog?: string;
   signal?: AbortSignal;
+  /** Skip creating TypeScript programs and include this note in coverage. */
+  tsProgramsDisabledReason?: string;
+  /** Additional runtime notes to include in coverage. */
+  extraNotes?: string[];
 }
 
 export function unresolvedByReason(edges: SparsityEdge[]): Record<UnresolvedReason, number> {
@@ -1243,6 +1247,8 @@ export class Collector {
     return this.exposed;
   }
 
+  private readonly ts = new TsAdapter();
+
   rubyFacts(path: string, lines: string[]): FileFacts | undefined {
     if (!this.rubyReady) return undefined;
     if (this.facts.has(path)) return this.facts.get(path);
@@ -1253,7 +1259,7 @@ export class Collector {
 
   tsFacts(path: string, lines: string[]): FileFacts | undefined {
     if (this.facts.has(path)) return this.facts.get(path);
-    const facts = tsAdapter.parse(path, lines.join("\n"));
+    const facts = this.ts.parse(path, lines.join("\n"));
     this.facts.set(path, facts);
     return facts;
   }
@@ -1262,6 +1268,12 @@ export class Collector {
     // A template's markup is not Ruby: no parser reads it, so no facts are made up from it.
     if (templateName(path)) return undefined;
     return language === "ruby" ? this.rubyFacts(path, lines) : this.tsFacts(path, lines);
+  }
+
+  dispose(): void {
+    this.facts.clear();
+    this.files.clear();
+    this.ts.detach();
   }
 
   get atNodeCap(): boolean {
@@ -1275,7 +1287,7 @@ export class Collector {
     this.expandedCount = shared.expandedCount ?? (() => this.nodes.length);
     this.rubyIndex = shared.rubyIndex;
     this.rubyReady = shared.rubyReady ?? false;
-    if (shared.tsPrograms) tsAdapter.attach(shared.tsPrograms, options.cwd);
+    if (shared.tsPrograms) this.ts.attach(shared.tsPrograms, options.cwd);
   }
 
   private knownNode(candidate: Candidate): boolean {
@@ -1447,7 +1459,7 @@ export class Collector {
     const entries = language === "ruby" ? await this.entryRegistry() : undefined;
     const facts = template ? undefined : this.factsFor(language, display, lines);
     const hinted = facts && symbolHint ? facts.definitions.find((item) => item.symbol === symbolHint && item.startLine <= line && line <= item.endLine) : undefined;
-    const adapterDef = facts ? (language === "ruby" ? rubyAdapter.definitionAt(facts, line) : tsAdapter.definitionAt(facts, line)) : undefined;
+    const adapterDef = facts ? (language === "ruby" ? rubyAdapter.definitionAt(facts, line) : this.ts.definitionAt(facts, line)) : undefined;
     const def = template ? templateDefinition(template, lines) : hinted ?? adapterDef ?? findDefinition(language, lines, line);
     if (!def) return undefined;
     const key = `${display}:${def.startLine}:${def.symbol}`;
@@ -1702,7 +1714,7 @@ export class Collector {
       return { sites, effects };
     }
     if (facts && node.language === "javascript") {
-      const sites = tsAdapter.calls(facts, def).filter((site) => site.target || !(site.source === "member" && JS_BUILTIN_MEMBERS.has(site.name)));
+      const sites = this.ts.calls(facts, def).filter((site) => site.target || !(site.source === "member" && JS_BUILTIN_MEMBERS.has(site.name)));
       return { sites, effects: [] };
     }
     const sites = node.language === "ruby" ? extractRubyCalls(lines, def) : extractJsCalls(lines, def);
@@ -2121,8 +2133,9 @@ export class Collector {
       if (!lines || served === undefined || ripgrepText(served) !== hit.text) continue;
       if (language === "javascript") {
         if (insideJsImport(lines, hit.line)) continue;
-        const facts = this.tsFacts(hit.path, lines);
-        if (facts && !tsAdapter.confirmsReference(facts, hit.line, name)) continue;
+        // Syntax confirmation never needs a TypeScript program; keep unchosen reference hits detached.
+        const facts = this.facts.get(hit.path) ?? this.ts.parse(hit.path, lines.join("\n"), true);
+        if (facts && !this.ts.confirmsReference(facts, hit.line, name)) continue;
       }
       found.push(hit);
     }
@@ -2154,7 +2167,7 @@ export class Collector {
     const lines = await this.lines(hit.node.path);
     const facts = lines ? this.factsFor(hit.node.language, hit.node.path, lines) : undefined;
     if (!facts) return { guards: [] };
-    const adapter = hit.node.language === "ruby" ? rubyAdapter : tsAdapter;
+    const adapter = hit.node.language === "ruby" ? rubyAdapter : this.ts;
     const site = adapter.calls(facts, hit.def).find((item) => item.line === hit.line && item.name === name);
     return site ? { site, guards: site.guards ?? [] } : { guards: adapter.guardsAt(facts, hit.def, hit.line) };
   }
@@ -2163,7 +2176,7 @@ export class Collector {
   private async wayIn(hit: ReferenceHit, name: string): Promise<WayIn | undefined> {
     const lines = await this.lines(hit.node.path);
     const facts = lines ? this.tsFacts(hit.node.path, lines) : undefined;
-    return facts ? tsAdapter.wayIn(facts, hit.def, hit.line, name) : undefined;
+    return facts ? this.ts.wayIn(facts, hit.def, hit.line, name) : undefined;
   }
 
   /** `path` imports `name` from the module at `target`, by a relative import of its own. */
@@ -2386,12 +2399,21 @@ export class Collector {
     const lines = await this.lines(node.path);
     const facts = lines ? this.factsFor(node.language, node.path, lines) : undefined;
     if (!lines || !facts) return [];
-    const adapter = node.language === "ruby" ? rubyAdapter : tsAdapter;
+    const adapter = node.language === "ruby" ? rubyAdapter : this.ts;
     return adapter.setupBlocks(facts, def).map((block) => ({ ...block, lines: lines.slice(block.startLine - 1, Math.min(block.endLine, block.startLine + maxLines - 1)) }));
   }
 }
 
 export async function collectSparsity(options: SparsityOptions): Promise<SparsityResult> {
+  const cleanup: Array<() => void> = [];
+  try {
+    return await executeCollectSparsity(options, cleanup);
+  } finally {
+    for (const release of cleanup) release();
+  }
+}
+
+async function executeCollectSparsity(options: SparsityOptions, cleanup: Array<() => void>): Promise<SparsityResult> {
   const startedAt = Date.now();
   const { path, line } = parseTarget(options.target);
   const absolute = ensureInsideCwd(options.cwd, path);
@@ -2405,10 +2427,14 @@ export async function collectSparsity(options: SparsityOptions): Promise<Sparsit
   const rubyIndex = language === "ruby" && rubyReady && options.indexCacheDir
     ? await buildRubyIndex({ cwd: options.cwd, root: displaySearchRoot(options.cwd, root), cacheDir: options.indexCacheDir, signal: options.signal })
     : undefined;
-  const tsPrograms = language === "javascript" ? new TsPrograms(options.cwd) : undefined;
+  const tsPrograms = language === "javascript" && !options.tsProgramsDisabledReason
+    ? new TsPrograms(options.cwd, undefined, { budgetMs: tsPrepareBudgetMs(options.budgetMs) })
+    : undefined;
+  if (tsPrograms) cleanup.push(() => tsPrograms.dispose());
   tsPrograms?.prepare([absolute], options.signal);
   const setupMs = Date.now() - startedAt;
   const collector = new Collector({ ...options, capReferences: true }, root, { rubyReady, rubyIndex: rubyIndex && !rubyIndex.skipped ? rubyIndex : undefined, tsPrograms });
+  cleanup.push(() => collector.dispose());
   const anchor = await collector.node(displaySearchRoot(options.cwd, absolute), line, 0, line);
   if (!anchor) throw new Error(`no definition found around ${path}:${line}`);
   anchor.node.vicinity = await collector.surroundings(anchor.node);
@@ -2429,6 +2455,8 @@ export async function collectSparsity(options: SparsityOptions): Promise<Sparsit
   const notes = [
     ...collector.notes,
     ...(describeRubyIndex(rubyIndex) ? [describeRubyIndex(rubyIndex)!] : []),
+    ...(options.extraNotes ?? []),
+    ...(language === "javascript" && options.tsProgramsDisabledReason ? [options.tsProgramsDisabledReason] : []),
     ...(tsPrograms?.describe() ?? []),
     ...(language === "ruby" && !rubyReady ? ["Prism parser unavailable; Ruby definitions and calls came from the regex engine."] : []),
     language === "ruby"
