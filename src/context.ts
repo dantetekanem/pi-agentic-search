@@ -30,6 +30,8 @@ export interface ContextRuntime {
   indexCacheDir?: string;
   metricsLog?: string;
   signal?: AbortSignal;
+  tsProgramsDisabledReason?: string;
+  extraNotes?: string[];
 }
 
 export async function repositoryCwd(requested: unknown, fallback: string): Promise<string> {

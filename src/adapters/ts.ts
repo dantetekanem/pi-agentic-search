@@ -14,14 +14,35 @@ interface TsFacts extends FileFacts {
 export interface ProgramHandle {
   configPath?: string;
   program: ts.Program;
-  checker: ts.TypeChecker;
+  readonly checker: ts.TypeChecker;
   roots: Set<string>;
   createdMs: number;
   fileCount: number;
   byRealPath: Map<string, ts.SourceFile>;
 }
 
-const MAX_PROGRAMS_PER_RUN = 4;
+export interface TsProgramLimits {
+  maxPrograms?: number;
+  maxFiles?: number;
+  budgetMs?: number;
+}
+
+export const MAX_PROGRAMS_PER_RUN = 4;
+export const MAX_PROGRAM_FILES_PER_RUN = 10_000;
+
+export function tsPrepareBudgetMs(budgetMs: number): number {
+  return Math.min(budgetMs, Math.max(2_000, Math.floor(budgetMs / 2)));
+}
+
+const CONFIG_HOST: ts.ParseConfigHost = {
+  useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
+  readDirectory: () => [],
+  fileExists: ts.sys.fileExists,
+  readFile: ts.sys.readFile,
+};
+
+// The public syntax-diagnostic API can inspect detached ASTs without loading project files.
+const SYNTAX_PROGRAM = ts.createProgram([], { noLib: true, noResolve: true, types: [] });
 
 const TEST_CALLS = new Set(["describe", "it", "test", "context", "specify", "suite"]);
 const COMPONENT_WRAPPERS = /^(?:React\.)?(?:memo|forwardRef|lazy|observer)$|^styled(?:\.|\(|$)|^create[A-Z]\w*$/;
@@ -38,9 +59,21 @@ const BASE_OPTIONS: ts.CompilerOptions = {
 
 export class TsPrograms {
   private readonly handles = new Map<string, ProgramHandle>();
+  private readonly summaries: Array<{ config: string; roots: number; files: number; ms: number }> = [];
+  private readonly skippedConfigs = new Set<string>();
+  private readonly maxPrograms: number;
+  private readonly maxFiles: number;
+  private readonly budgetMs?: number;
+  private totalFiles = 0;
+  private deadlineMs?: number;
+  private disposed = false;
   readonly notes: string[] = [];
 
-  constructor(private readonly cwd: string, private readonly overlay: Map<string, string> = new Map()) {}
+  constructor(private readonly cwd: string, private readonly overlay: Map<string, string> = new Map(), limits: TsProgramLimits = {}) {
+    this.maxPrograms = limits.maxPrograms ?? MAX_PROGRAMS_PER_RUN;
+    this.maxFiles = limits.maxFiles ?? MAX_PROGRAM_FILES_PER_RUN;
+    this.budgetMs = limits.budgetMs;
+  }
 
   private host(options: ts.CompilerOptions): ts.CompilerHost {
     const host = ts.createCompilerHost(options, true);
@@ -54,30 +87,65 @@ export class TsPrograms {
     return host;
   }
 
+  private configLabel(configPath: string | undefined): string {
+    return configPath ? relative(this.cwd, configPath) : "default options";
+  }
+
+  private skipReason(): string | undefined {
+    if (this.disposed) return "programs disposed";
+    if (this.handles.size >= this.maxPrograms) return `program cap (${this.maxPrograms}) reached`;
+    if (this.totalFiles >= this.maxFiles) return `source-file budget (${this.totalFiles}/${this.maxFiles}) reached`;
+    if (this.deadlineMs !== undefined && Date.now() >= this.deadlineMs) return `preparation time budget (${this.budgetMs} ms) reached`;
+    return undefined;
+  }
+
+  private noteSkipped(configPath: string | undefined, reason: string): void {
+    const key = configPath ?? "";
+    if (this.skippedConfigs.has(key)) return;
+    this.skippedConfigs.add(key);
+    this.notes.push(`TypeScript program for ${this.configLabel(configPath)} skipped (${reason}); syntax and import resolution used instead.`);
+  }
+
   configFor(absolutePath: string): string | undefined {
     return ts.findConfigFile(dirname(absolutePath), ts.sys.fileExists, "tsconfig.json");
   }
 
   prepare(absolutePaths: string[], signal?: AbortSignal): void {
+    if (this.disposed) return;
+    if (this.budgetMs !== undefined && this.deadlineMs === undefined) this.deadlineMs = Date.now() + this.budgetMs;
     const groups = new Map<string, string[]>();
     for (const path of absolutePaths) {
       const config = this.configFor(path) ?? "";
-      groups.set(config, [...(groups.get(config) ?? []), path]);
+      const list = groups.get(config);
+      if (list) list.push(path);
+      else groups.set(config, [path]);
     }
     for (const [config, roots] of groups) {
       if (signal?.aborted) return;
+      if (this.handles.has(config)) continue;
+      const reason = this.skipReason();
+      if (reason) {
+        this.noteSkipped(config || undefined, reason);
+        continue;
+      }
       this.ensure(config || undefined, roots);
     }
   }
 
   sourceFileFor(absolutePath: string): { handle: ProgramHandle; sourceFile: ts.SourceFile } | undefined {
+    if (this.disposed) return undefined;
     const real = realOf(absolutePath);
     for (const handle of this.handles.values()) {
       const direct = handle.program.getSourceFile(absolutePath) ?? handle.byRealPath.get(real);
       if (direct) return { handle, sourceFile: direct };
     }
     const config = this.configFor(absolutePath) ?? "";
-    if (this.handles.has(config) || this.handles.size >= MAX_PROGRAMS_PER_RUN) return undefined;
+    if (this.handles.has(config)) return undefined;
+    const reason = this.skipReason();
+    if (reason) {
+      this.noteSkipped(config || undefined, reason);
+      return undefined;
+    }
     const created = this.ensure(config || undefined, [absolutePath]);
     const sourceFile = created?.program.getSourceFile(absolutePath) ?? created?.byRealPath.get(real);
     return created && sourceFile ? { handle: created, sourceFile } : undefined;
@@ -92,7 +160,7 @@ export class TsPrograms {
       if (read.error) {
         this.notes.push(`tsconfig ${relative(this.cwd, configPath)} could not be read; default compiler options used.`);
       } else {
-        const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, dirname(configPath), BASE_OPTIONS, configPath);
+        const parsed = ts.parseJsonConfigFileContent(read.config, CONFIG_HOST, dirname(configPath), BASE_OPTIONS, configPath);
         options = { ...parsed.options, ...BASE_OPTIONS };
         projectReferences = parsed.projectReferences;
       }
@@ -101,22 +169,35 @@ export class TsPrograms {
       const program = ts.createProgram({ rootNames: roots, options, projectReferences, oldProgram: previous?.program, host: this.host(options) });
       const byRealPath = new Map<string, ts.SourceFile>();
       for (const sourceFile of program.getSourceFiles()) byRealPath.set(realOf(sourceFile.fileName), sourceFile);
+      let cachedChecker: ts.TypeChecker | undefined;
+      const fileCount = program.getSourceFiles().length;
+      const createdMs = Date.now() - started;
       const handle: ProgramHandle = {
         configPath,
         program,
-        checker: program.getTypeChecker(),
+        get checker() {
+          return (cachedChecker ??= program.getTypeChecker());
+        },
         roots: new Set(roots),
-        createdMs: Date.now() - started,
-        fileCount: program.getSourceFiles().length,
+        createdMs,
+        fileCount,
         byRealPath,
       };
       this.handles.set(configPath ?? "", handle);
-      this.notes.push(`TypeScript program for ${configPath ? relative(this.cwd, configPath) : "default options"}: ${roots.length} root file${roots.length === 1 ? "" : "s"}, ${handle.fileCount} source files, ${handle.createdMs} ms.`);
+      this.totalFiles += fileCount;
+      const label = this.configLabel(configPath);
+      this.summaries.push({ config: label, roots: roots.length, files: fileCount, ms: createdMs });
+      this.notes.push(`TypeScript program for ${label}: ${roots.length} root file${roots.length === 1 ? "" : "s"}, ${fileCount} source files, ${createdMs} ms.`);
       return handle;
     } catch (error) {
-      this.notes.push(`TypeScript program for ${configPath ?? "default options"} failed: ${error instanceof Error ? error.message : String(error)}`);
+      this.notes.push(`TypeScript program for ${this.configLabel(configPath)} failed: ${error instanceof Error ? error.message : String(error)}`);
       return undefined;
     }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.handles.clear();
   }
 
   describe(): string[] {
@@ -124,12 +205,7 @@ export class TsPrograms {
   }
 
   summary(): Array<{ config: string; roots: number; files: number; ms: number }> {
-    return [...this.handles.values()].map((handle) => ({
-      config: handle.configPath ? relative(this.cwd, handle.configPath) : "default options",
-      roots: handle.roots.size,
-      files: handle.fileCount,
-      ms: handle.createdMs,
-    }));
+    return [...this.summaries];
   }
 }
 
@@ -492,18 +568,6 @@ class Calls {
     return { target: { path: real, line: lineOf(declFile, declaration.getStart(declFile)), symbol: symbol.getName(), declaration: real.endsWith(".d.ts") }, builtin: false };
   }
 
-  private receiverType(node: ts.Expression): string | undefined {
-    const handle = this.facts.handle;
-    if (!handle) return undefined;
-    try {
-      const type = handle.checker.getTypeAtLocation(node);
-      const text = handle.checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation);
-      return text === "any" || text === "unknown" ? undefined : text.slice(0, 60);
-    } catch {
-      return undefined;
-    }
-  }
-
   visit(node: ts.Node): void {
     const sf = this.facts.sourceFile;
     if (ts.isCallExpression(node)) {
@@ -513,7 +577,7 @@ class Calls {
         const receiver = expression.expression.getText(sf).slice(0, 40);
         const { target, builtin } = this.resolve(expression.name);
         if (!builtin) {
-          this.push({ name: expression.name.text, receiver, line, relationship: "calls", source: "member", receiverKind: receiver === "this" ? "self" : "local", receiverType: this.receiverType(expression.expression), via: target ? "checker" : undefined, target });
+          this.push({ name: expression.name.text, receiver, line, relationship: "calls", source: "member", receiverKind: receiver === "this" ? "self" : "local", via: target ? "checker" : undefined, target });
         }
       } else if (ts.isIdentifier(expression)) {
         if (expression.text !== this.def.name || this.def.kind === "test") {
@@ -561,14 +625,17 @@ class Calls {
 
 export class TsAdapter implements LanguageAdapter {
   readonly language = "javascript" as const;
-  // The public syntax-diagnostic API can inspect detached ASTs without loading project files.
-  private readonly syntaxProgram = ts.createProgram([], { noLib: true, noResolve: true, types: [] });
   private programs?: TsPrograms;
   private cwd = "";
 
   attach(programs: TsPrograms, cwd: string): void {
     this.programs = programs;
     this.cwd = cwd;
+  }
+
+  detach(): void {
+    this.programs = undefined;
+    this.cwd = "";
   }
 
   ready(): Promise<boolean> {
@@ -591,7 +658,7 @@ export class TsAdapter implements LanguageAdapter {
       definitions: extractor.definitions.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine),
       namespaces: [],
       ivars: new Map(),
-      errors: this.syntaxProgram.getSyntacticDiagnostics(sourceFile).length,
+      errors: SYNTAX_PROGRAM.getSyntacticDiagnostics(sourceFile).length,
       sourceFile,
       defNodes: extractor.defNodes,
       handle: fromProgram && fromProgram.text === source ? handle : undefined,

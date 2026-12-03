@@ -32,7 +32,7 @@ import type { PackageEntry } from "./adapters/package-entries.ts";
 import { isCodeEntry, type CodeEntry } from "./adapters/js-entries.ts";
 import { isTemplatePath } from "./adapters/ruby-views.ts";
 import { hasNoEnding, scriptLanguage, type ScriptEntry } from "./scripts.ts";
-import { tsAdapter, TsPrograms } from "./adapters/ts.ts";
+import { tsAdapter, tsPrepareBudgetMs, TsPrograms } from "./adapters/ts.ts";
 import type { AdapterDefinition, Effect, Guard } from "./adapters/types.ts";
 import { displaySearchRoot, normalizeRepoRelativePath } from "./shared.ts";
 import { ensureInsideCwd } from "./sparsity-shared.ts";
@@ -59,6 +59,10 @@ export interface ScanOptions {
   allCallers?: boolean;
   /** List every test definition that references an anchor in `testDefinitions`, with its calls and setup blocks. */
   allTests?: boolean;
+  /** Skip creating TypeScript programs and include this note in coverage. */
+  tsProgramsDisabledReason?: string;
+  /** Additional runtime notes to include in coverage. */
+  extraNotes?: string[];
 }
 
 /** A test definition that references an anchor. Its own calls are the `calls` edges from `id`. */
@@ -506,6 +510,15 @@ function anchorPriority(file: ChangedFile, def: Definition): number {
 }
 
 export async function scanSparsity(options: ScanOptions): Promise<ScanResult> {
+  const cleanup: Array<() => void> = [];
+  try {
+    return await executeScanSparsity(options, cleanup);
+  } finally {
+    for (const release of cleanup) release();
+  }
+}
+
+async function executeScanSparsity(options: ScanOptions, cleanup: Array<() => void>): Promise<ScanResult> {
   const budget = new Budget(options.budgetMs);
   let counter = 0;
   const nextId = () => `n${++counter}`;
@@ -584,11 +597,22 @@ export async function scanSparsity(options: ScanOptions): Promise<ScanResult> {
   const rubyReady = files.some((file) => file.language === "ruby") ? await rubyAdapter.ready() : false;
   const rubyIndexes = new Map<string, RubyIndex>();
   // A script with no ending is parsed on its own: the TypeScript programs take files by their endings.
-  const tsFiles = files.filter((file) => file.language === "javascript" && !hasNoEnding(file.path) && file.status !== "deleted" && anchored(file)).map((file) => resolve(cwd, file.path));
-  const tsPrograms = tsFiles.length ? new TsPrograms(cwd, headContentAbsolute) : undefined;
+  const tsFiles = files
+    .filter((file) => file.language === "javascript" && !hasNoEnding(file.path) && file.status !== "deleted" && anchored(file))
+    .sort((a, b) => Number(a.kind === "test") - Number(b.kind === "test"))
+    .map((file) => resolve(cwd, file.path));
+  const tsPrograms = tsFiles.length && !options.tsProgramsDisabledReason
+    ? new TsPrograms(cwd, headContentAbsolute, { budgetMs: tsPrepareBudgetMs(options.budgetMs) })
+    : undefined;
+  if (tsPrograms) cleanup.push(() => tsPrograms.dispose());
+  if (options.extraNotes?.length) indexNotes.push(...options.extraNotes);
+  if (tsFiles.length && options.tsProgramsDisabledReason) indexNotes.push(options.tsProgramsDisabledReason);
   tsPrograms?.prepare(tsFiles, signal);
   indexNotes.push(...(tsPrograms?.describe() ?? []));
   const collectors = new Map<string, Collector>();
+  cleanup.push(() => {
+    for (const collector of collectors.values()) collector.dispose();
+  });
   const rootOverride = options.root && resolve(cwd, options.root) !== resolve(cwd) ? options.root : undefined;
   if (options.root && !rootOverride) indexNotes.push("Whole-repository root override ignored for a diff; using the nearest component root per changed file.");
   const rubyRoots = new Set<string>();
@@ -1057,7 +1081,7 @@ export async function scanSparsity(options: ScanOptions): Promise<ScanResult> {
     truncatedBy: budget.truncatedBy,
     frontier: [...new Set(all.flatMap((collector) => collector.frontier))],
     cycles: [...new Set(all.flatMap((collector) => collector.cycles))],
-    notes: [...new Set([...indexNotes.filter((note) => !note.startsWith("Scanning code changes")), ...(files.some((file) => file.language === "ruby") && !rubyReady ? ["Prism parser unavailable; Ruby definitions and calls came from the regex engine."] : []), ...all.flatMap((collector) => collector.notes)])],
+    notes: [...new Set([...indexNotes.filter((note) => !note.startsWith("Scanning code changes")), ...(tsPrograms?.describe() ?? []), ...(files.some((file) => file.language === "ruby") && !rubyReady ? ["Prism parser unavailable; Ruby definitions and calls came from the regex engine."] : []), ...all.flatMap((collector) => collector.notes)])],
     rgCalls: budget.rgCalls,
     elapsedMs: budget.elapsedMs,
   };

@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.cli.json",
+  "compilerOptions": {
+    "noCheck": true,
+    "types": []
+  }
+}

@@ -1,23 +1,237 @@
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdtemp, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, getAgentDir, truncateHead, type TruncationResult } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { summarizeMetrics } from "./metrics.ts";
 import { clampInt } from "./shared.ts";
-import { formatSparsity } from "./sparsity.ts";
 import { packId } from "./sparsity-scan.ts";
-import { collectContext, scanContext, repositoryCwd } from "./context.ts";
+import { repositoryCwd } from "./context.ts";
+import { runWorkerRequest, type WorkerRequest, type WorkerResponse } from "./sparsity-worker.ts";
 
 interface ThemeLike {
   fg(color: string, text: string): string;
   bold(text: string): string;
 }
 
+export interface WorkerRunOptions {
+  signal?: AbortSignal;
+  heapLimitMb?: number;
+  timeoutMs?: number;
+  workerArgs?: string[] | null;
+}
+
+type WorkerOutcome =
+  | { status: "ok"; value: { text: string; details: Record<string, unknown> } }
+  | { status: "oom"; message: string }
+  | { status: "error"; message: string };
+
+const DEFAULT_WORKER_HEAP_MB = 3072;
+const WORKER_STDERR_LIMIT = 16 * 1024;
+const WORKER_KILL_GRACE_MS = 1_500;
+const WORKER_MIN_TIMEOUT_MS = 90_000;
+const WORKER_MAX_TIMEOUT_MS = 300_000;
+
 const metricsLogPath = () => join(getAgentDir(), "sparsity", "metrics.jsonl");
 const indexCacheDir = () => join(getAgentDir(), "sparsity", "index");
+
+function workerEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (env.NODE_OPTIONS) {
+    const cleaned = env.NODE_OPTIONS.replace(/(?:^|\s)--max[-_]old[-_]space[-_]size(?:=\S+|\s+\S+)?/g, "").trim();
+    if (cleaned) env.NODE_OPTIONS = cleaned;
+    else delete env.NODE_OPTIONS;
+  }
+  return env;
+}
+
+function defaultResolveTsx(): string | undefined {
+  try {
+    return createRequire(import.meta.url).resolve("tsx");
+  } catch {
+    return undefined;
+  }
+}
+
+function newestSourceMtimeMs(dir: string): number {
+  let newest = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) newest = Math.max(newest, newestSourceMtimeMs(full));
+    else if (entry.name.endsWith(".ts")) newest = Math.max(newest, statSync(full).mtimeMs);
+  }
+  return newest;
+}
+
+export function resolveWorkerArgs(
+  heapLimitMb: number,
+  paths: { distWorker?: string; srcWorker?: string; srcDir?: string; resolveTsx?: () => string | undefined } = {},
+): string[] | undefined {
+  const heapFlag = `--max-old-space-size=${heapLimitMb}`;
+  const distWorker = paths.distWorker ?? fileURLToPath(new URL("../dist/sparsity-worker.js", import.meta.url));
+  const srcWorker = paths.srcWorker ?? fileURLToPath(new URL("./sparsity-worker.ts", import.meta.url));
+  const srcDir = paths.srcDir ?? fileURLToPath(new URL(".", import.meta.url));
+  const tsxPath = existsSync(srcWorker) ? (paths.resolveTsx ?? defaultResolveTsx)() : undefined;
+
+  if (existsSync(distWorker)) {
+    if (!tsxPath || !existsSync(srcDir)) return [heapFlag, distWorker];
+    try {
+      if (statSync(distWorker).mtimeMs >= newestSourceMtimeMs(srcDir)) return [heapFlag, distWorker];
+    } catch {
+      return [heapFlag, distWorker];
+    }
+    return [heapFlag, "--import", pathToFileURL(tsxPath).href, srcWorker];
+  }
+  return tsxPath ? [heapFlag, "--import", pathToFileURL(tsxPath).href, srcWorker] : undefined;
+}
+
+function isWorkerResponse(value: unknown): value is WorkerResponse {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  if (candidate.ok === true) {
+    return typeof candidate.text === "string" && Boolean(candidate.details) && typeof candidate.details === "object" && !Array.isArray(candidate.details);
+  }
+  if (candidate.ok === false) return typeof candidate.message === "string";
+  return false;
+}
+
+function isWorkerOom(code: number | null, exitSignal: NodeJS.Signals | null, stderr: string): boolean {
+  return /JavaScript heap out of memory|Allocation failed -|ERR_WORKER_OUT_OF_MEMORY/i.test(stderr)
+    || ((exitSignal === "SIGABRT" || code === 134) && /Mark-Compact|Ineffective mark-compacts|V8::FatalProcessOutOfMemory/i.test(stderr));
+}
+
+function classifyWorkerClose(
+  state: { aborted: boolean; timedOut: boolean; response?: WorkerResponse },
+  code: number | null,
+  exitSignal: NodeJS.Signals | null,
+  stderr: string,
+  timeoutMs: number,
+): WorkerOutcome {
+  if (state.aborted) return { status: "error", message: "sparsity worker aborted" };
+  if (state.timedOut) return { status: "error", message: `sparsity worker timed out after ${timeoutMs} ms` };
+  if (state.response) {
+    return state.response.ok
+      ? { status: "ok", value: { text: state.response.text, details: state.response.details } }
+      : { status: "error", message: state.response.message };
+  }
+  if (isWorkerOom(code, exitSignal, stderr)) {
+    return { status: "oom", message: "sparsity worker exhausted its JavaScript heap limit" };
+  }
+  const tail = stderr.trim().split("\n").slice(-3).join(" | ");
+  const reason = exitSignal ? `signal ${exitSignal}` : `exit code ${code ?? "unknown"}`;
+  return { status: "error", message: `sparsity worker exited unexpectedly (${reason})${tail ? `: ${tail}` : ""}` };
+}
+
+function spawnWorkerOnce(request: WorkerRequest, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<WorkerOutcome> {
+  if (signal?.aborted) return Promise.resolve({ status: "error", message: "sparsity worker aborted" });
+  return new Promise((resolveOutcome) => {
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe", "ipc"], env: workerEnv(), windowsHide: true });
+    child.stdout?.resume();
+
+    let stderr = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-WORKER_STDERR_LIMIT);
+    });
+
+    const state: { settled: boolean; aborted: boolean; timedOut: boolean; response?: WorkerResponse } = {
+      settled: false,
+      aborted: false,
+      timedOut: false,
+    };
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const terminate = () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill("SIGTERM");
+      killTimer ??= setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }, WORKER_KILL_GRACE_MS);
+      killTimer.unref();
+    };
+
+    const timeout = setTimeout(() => {
+      state.timedOut = true;
+      terminate();
+    }, timeoutMs);
+    timeout.unref();
+
+    const onAbort = () => {
+      state.aborted = true;
+      terminate();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const finish = (outcome: WorkerOutcome) => {
+      if (state.settled) return;
+      state.settled = true;
+      clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener("abort", onAbort);
+      resolveOutcome(outcome);
+    };
+
+    child.once("message", (value: unknown) => {
+      if (isWorkerResponse(value)) state.response = value;
+    });
+    child.once("error", (error) => {
+      finish({ status: "error", message: `sparsity worker failed to start: ${error.message}` });
+    });
+    child.once("close", (code, exitSignal) => {
+      finish(classifyWorkerClose(state, code, exitSignal, stderr, timeoutMs));
+    });
+
+    try {
+      child.send(request, (error) => {
+        if (error && !state.settled) terminate();
+      });
+    } catch (error) {
+      terminate();
+      finish({ status: "error", message: `sparsity worker failed to receive request: ${error instanceof Error ? error.message : String(error)}` });
+    }
+  });
+}
+
+export async function runSparsityWorker(request: WorkerRequest, options: WorkerRunOptions = {}): Promise<{ text: string; details: Record<string, unknown> }> {
+  const heapLimitMb = options.heapLimitMb ?? DEFAULT_WORKER_HEAP_MB;
+  const args = options.workerArgs === null ? undefined : options.workerArgs ?? resolveWorkerArgs(heapLimitMb);
+  if (!args) {
+    const inProcessRequest: WorkerRequest = {
+      ...request,
+      runtime: {
+        ...request.runtime,
+        extraNotes: [
+          ...(request.runtime.extraNotes ?? []),
+          "Sparsity worker unavailable; ran in-process without isolated heap limits.",
+        ],
+      },
+    };
+    return runWorkerRequest(inProcessRequest, options.signal);
+  }
+  const budgetMs = clampInt(request.params.budget_ms, request.kind === "scan" ? 30_000 : 20_000, 2_000, request.kind === "scan" ? 120_000 : 60_000);
+  const timeoutMs = options.timeoutMs ?? Math.min(WORKER_MAX_TIMEOUT_MS, Math.max(WORKER_MIN_TIMEOUT_MS, budgetMs * 2 + 30_000));
+  const first = await spawnWorkerOnce(request, args, timeoutMs, options.signal);
+  if (first.status === "ok") return first.value;
+  if (first.status === "oom" && !options.signal?.aborted && !request.runtime.tsProgramsDisabledReason) {
+    const retryRequest: WorkerRequest = {
+      ...request,
+      runtime: {
+        ...request.runtime,
+        tsProgramsDisabledReason: `TypeScript compiler programs skipped after worker exceeded its ${heapLimitMb} MiB heap limit; syntax and import resolution used instead.`,
+      },
+    };
+    const retry = await spawnWorkerOnce(retryRequest, args, timeoutMs, options.signal);
+    if (retry.status === "ok") return retry.value;
+    throw new Error(retry.message);
+  }
+  throw new Error(first.message);
+}
 
 export function renderSparsityCall(args: any, theme: ThemeLike): Text {
   if (args.target === undefined) {
@@ -94,10 +308,12 @@ export function registerSparsityTools(pi: ExtensionAPI): void {
       const outputDir = typeof params.output_dir === "string" && params.output_dir.trim()
         ? params.output_dir.trim()
         : join(getAgentDir(), "sparsity", packId(cwd, diff, String(Date.now())));
-      const result = await scanContext(params, cwd, outputDir, { indexCacheDir: indexCacheDir(), metricsLog: metricsLogPath(), signal });
-      const { inline, ...details } = result;
-      const text = await writeFullOutputIfTruncated(inline, "pi-sparsity-scan-", details as unknown as { truncation?: TruncationResult; fullOutputPath?: string });
-      return { content: [{ type: "text", text }], details: { ...details, nodes: undefined, edges: undefined, sections: details.sections.map((section) => ({ ...section, body: undefined })) } };
+      const result = await runSparsityWorker(
+        { kind: "scan", params, cwd, outputDir, runtime: { indexCacheDir: indexCacheDir(), metricsLog: metricsLogPath() } },
+        { signal },
+      );
+      const text = await writeFullOutputIfTruncated(result.text, "pi-sparsity-scan-", result.details as { truncation?: TruncationResult; fullOutputPath?: string });
+      return { content: [{ type: "text", text }], details: result.details };
     },
 
     renderCall: renderSparsityCall,
@@ -116,10 +332,13 @@ export function registerSparsityTools(pi: ExtensionAPI): void {
     parameters: SparsityParams,
 
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const result = await collectContext(params, await repositoryCwd(params.cwd, ctx.cwd), { indexCacheDir: indexCacheDir(), metricsLog: metricsLogPath(), signal });
-      const details: Record<string, unknown> = { ...result };
-      const text = await writeFullOutputIfTruncated(formatSparsity(result), "pi-sparsity-collect-", details as { truncation?: TruncationResult; fullOutputPath?: string });
-      return { content: [{ type: "text", text }], details };
+      const cwd = await repositoryCwd(params.cwd, ctx.cwd);
+      const result = await runSparsityWorker(
+        { kind: "collect", params, cwd, runtime: { indexCacheDir: indexCacheDir(), metricsLog: metricsLogPath() } },
+        { signal },
+      );
+      const text = await writeFullOutputIfTruncated(result.text, "pi-sparsity-collect-", result.details as { truncation?: TruncationResult; fullOutputPath?: string });
+      return { content: [{ type: "text", text }], details: result.details };
     },
 
     renderCall: renderSparsityCall,
