@@ -80,6 +80,25 @@ test("high-hit single file keeps counts while bounding snippet retention", () =>
   assert.ok(result.coverage.omittedMatches >= 49_968);
 }));
 
+test("dense retention prefers late contextual evidence and preserves earliest ties", () => fixture(async (cwd) => {
+  await writeFile(join(cwd, "target.ts"), [
+    ...Array.from({ length: 40 }, (_, index) => `needle(${index});`),
+    `needle(); ${" ".repeat(100)}importantContext`,
+    "needle(importantContext);",
+    "needle(importantContext);",
+    "needle(importantContext);",
+  ].join("\n"));
+  const limits = { ...RETRIEVAL_LIMITS, snippetsPerFile: 2, snippetBytes: 40 };
+  const request = new SearchRequest(undefined, 30_000, limits, { context: ["important", "context"] });
+  try {
+    await runRg(["--json", "needle", "target.ts"], cwd, ["target.ts"], request);
+
+    assert.equal(request.totalMatches, 44);
+    assert.equal(request.truncatedMatches, 1);
+    assert.deepEqual(request.matches.map((match) => match.lineNumber), [43, 42]);
+  } finally { request.dispose(); }
+}));
+
 test("unresolved relationships make related coverage partial", () => fixture(async (cwd) => {
   await writeFile(join(cwd, "target.ts"), "import { needle } from './missing';\nneedle();\n");
   const result = await search(cwd, { query: "needle", path: "target.ts", expand_related: true });

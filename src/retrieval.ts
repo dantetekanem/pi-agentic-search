@@ -19,6 +19,7 @@ export class SearchRequest {
   readonly limits: typeof RETRIEVAL_LIMITS;
   retainedBytes = 0;
   exhaustedReason?: string;
+  private readonly retentionScores = new WeakMap<CodeMatch, number>();
   private readonly deadline: number;
   private readonly timer: ReturnType<typeof setTimeout>;
   private readonly onAbort = () => this.controller.abort(this.parentSignal?.reason);
@@ -63,6 +64,14 @@ export class SearchRequest {
   get matches(): CodeMatch[] { return [...this.files.values()].flatMap((file) => file.matches); }
   get totalMatches(): number { return [...this.files.values()].reduce((sum, file) => sum + file.matchCount, 0); }
 
+  private retentionScore(match: CodeMatch): number {
+    const cached = this.retentionScores.get(match);
+    if (cached !== undefined) return cached;
+    const score = snippetPriority(match, this.ranking.intent, this.ranking.context);
+    this.retentionScores.set(match, score);
+    return score;
+  }
+
   consume(line: string, mapPath = normalizeRepoRelativePath): string | undefined {
     const event = decodeRipgrepEvent(line, mapPath);
     if (!event) return;
@@ -95,19 +104,23 @@ export class SearchRequest {
     match.submatches = match.submatches.slice(0, 32).map((span) => ({ ...span, text: Buffer.from(span.text).subarray(0, this.limits.snippetBytes).toString("utf8") }));
     const size = Buffer.byteLength(JSON.stringify(match));
     let replacement = -1;
+    let score: number | undefined;
     if (file.matches.length >= this.limits.snippetsPerFile) {
-      const priority = (candidate: CodeMatch) => snippetPriority(candidate, this.ranking.intent, this.ranking.context);
       replacement = file.matches.reduce((worst, candidate, index) => {
         const previous = file!.matches[worst]!;
-        return priority(candidate) < priority(previous) || (priority(candidate) === priority(previous) && candidate.lineNumber > previous.lineNumber) ? index : worst;
+        const difference = this.retentionScore(candidate) - this.retentionScore(previous);
+        return difference < 0 || (difference === 0 && candidate.lineNumber > previous.lineNumber) ? index : worst;
       }, 0);
       const previous = file.matches[replacement]!;
-      if (priority(match) < priority(previous) || (priority(match) === priority(previous) && match.lineNumber >= previous.lineNumber)) return;
+      score = snippetPriority(match, this.ranking.intent, this.ranking.context);
+      const difference = score - this.retentionScore(previous);
+      if (difference < 0 || (difference === 0 && match.lineNumber >= previous.lineNumber)) return;
     }
     const released = replacement < 0 ? 0 : Buffer.byteLength(JSON.stringify(file.matches[replacement]));
     if (this.retainedBytes - released + size > this.limits.retainedBytes) return;
     if (replacement < 0) file.matches.push(match);
     else file.matches[replacement] = match;
+    if (score !== undefined) this.retentionScores.set(match, score);
     this.retainedBytes += size - released;
   }
 }
