@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1 (2026-12-03)
+
+### Fixed
+
+- Bound TypeScript compiler memory and preparation time during sparsity scans and collections, and release compiler state after each run.
+- Isolate Pi sparsity tools in a worker process so compiler memory exhaustion does not crash the Pi session. Retry once without TypeScript compiler programs and report reduced coverage when that fallback is needed.
+- Build runnable worker artifacts for Git installs without requiring development dependencies.
+
 ## 0.8.0 (2026-11-24)
 
 ### Added
