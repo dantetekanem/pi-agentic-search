@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.2 (2026-12-03)
+
+### Changed
+
+- Ranked search reuses snippet scores when a file has many matches, reducing search time without changing which snippets are returned or their order.
+
 ## 0.8.1 (2026-12-03)
 
 ### Fixed
