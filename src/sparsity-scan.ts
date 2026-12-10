@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -265,6 +265,62 @@ function git(args: string[], cwd: string, signal?: AbortSignal): Promise<string>
       else resolvePromise(String(stdout ?? ""));
     });
   });
+}
+
+export async function gitCatFileBatch(specs: string[], cwd: string, signal?: AbortSignal): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  const unique = [...new Set(specs)].filter((spec) => !/[\r\n]/.test(spec));
+  if (!unique.length) return result;
+  const output = await new Promise<Buffer>((resolvePromise, rejectPromise) => {
+    const child = spawn("git", ["cat-file", "--batch"], { cwd, signal, stdio: ["pipe", "pipe", "pipe"] });
+    const chunks: Buffer[] = [];
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      child.kill();
+      settled = true;
+      rejectPromise(new Error("git cat-file --batch timed out"));
+    }, GIT_TIMEOUT_MS);
+    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectPromise(error);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0 && !chunks.length) {
+        rejectPromise(new Error(`git cat-file --batch failed: ${stderr.trim() || `exit ${code}`}`));
+        return;
+      }
+      resolvePromise(Buffer.concat(chunks));
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(`${unique.join("\n")}\n`);
+  });
+
+  let offset = 0;
+  for (const spec of unique) {
+    if (offset >= output.length) break;
+    const nl = output.indexOf(0x0a, offset);
+    if (nl < 0) break;
+    const header = output.subarray(offset, nl).toString("utf8");
+    offset = nl + 1;
+    const match = header.match(/^[0-9a-f]{40,} (\w+) (\d+)$/);
+    if (!match) continue;
+    const type = match[1]!;
+    const size = Number(match[2]);
+    if (offset + size > output.length) break;
+    if (type === "blob") result.set(spec, output.subarray(offset, offset + size).toString("utf8"));
+    offset += size + 1;
+  }
+  return result;
 }
 
 // Files that take effect at install, deploy or load. Dependency and schema paths win over the generated patterns.
@@ -575,12 +631,13 @@ async function executeScanSparsity(options: ScanOptions, cleanup: Array<() => vo
   const checkoutHead = options.anchors?.length || dirty ? head : (await git(["rev-parse", "HEAD"], cwd, signal).catch(() => head)).trim();
   if (checkoutHead !== head) {
     const readable = files.filter((file) => file.status !== "deleted" && !file.binary);
-    await pool(readable, SEARCH_CONCURRENCY, async (file) => {
-      const content = await git(["show", `${head}:${file.path}`], cwd, signal).catch(() => undefined);
-      if (content === undefined) return;
+    const blobs = await gitCatFileBatch(readable.map((file) => `${head}:${file.path}`), cwd, signal).catch(() => new Map<string, string>());
+    for (const file of readable) {
+      const content = blobs.get(`${head}:${file.path}`);
+      if (content === undefined) continue;
       headContent.set(file.path, content);
       headContentAbsolute.set(resolve(cwd, file.path), content);
-    });
+    }
     indexNotes.push(`checkout HEAD ${checkoutHead.slice(0, 12)} differs from range head ${head.slice(0, 12)}: the ${headContent.size} changed files were read at ${head.slice(0, 12)}, so anchors, snippets and line numbers are the range head's; callers, tests and unchanged files reflect the checkout.`);
   }
 
@@ -775,6 +832,14 @@ async function executeScanSparsity(options: ScanOptions, cleanup: Array<() => vo
   for (const candidate of chosen) await candidate.collector.refocus(candidate.node, candidate.changedLines, new Set(candidate.changedLines));
 
   const oldFiles = new Map<string, string[] | undefined>();
+  if (base) {
+    const oldPaths = [...new Set(files.filter((file) => file.status !== "added" && !file.binary).map((file) => file.oldPath ?? file.path))];
+    const blobs = await gitCatFileBatch(oldPaths.map((path) => `${base}:${path}`), cwd, signal).catch(() => new Map<string, string>());
+    for (const path of oldPaths) {
+      const content = blobs.get(`${base}:${path}`);
+      oldFiles.set(path, content === undefined ? undefined : content.split("\n"));
+    }
+  }
   const oldLines = async (path: string): Promise<string[] | undefined> => {
     if (!base) return undefined;
     if (oldFiles.has(path)) return oldFiles.get(path);
@@ -902,8 +967,13 @@ async function executeScanSparsity(options: ScanOptions, cleanup: Array<() => vo
   const notSearched: CallerSearch = { hits: [], count: { total: 0, shown: 0, complete: false } };
   const lookups = await pool(chosen, SEARCH_CONCURRENCY, async (candidate) => {
     if (budget.exhausted || signal?.aborted) return { callers: notSearched, tests: [] as ReferenceHit[] };
+    if (options.allCallers) {
+      const callers = await candidate.collector.callers(candidate.node, candidate.def, signal, "all");
+      const tests = candidate.def.kind === "template" ? [] : callers.hits.filter((hit) => hit.test);
+      return { callers, tests };
+    }
     const [callers, tests] = await Promise.all([
-      candidate.collector.callers(candidate.node, candidate.def, signal, options.allCallers ? "all" : 6),
+      candidate.collector.callers(candidate.node, candidate.def, signal, 6),
       candidate.collector.tests(candidate.node, candidate.def, signal, options.allTests ? "all" : 8),
     ]);
     return { callers, tests };
@@ -1037,14 +1107,10 @@ async function executeScanSparsity(options: ScanOptions, cleanup: Array<() => vo
       if (!file.language || !anchored(file) || !file.oldRanges.length) continue;
       if (budget.exhausted) break;
       const oldPath = file.oldPath ?? file.path;
-      let oldLines: string[];
-      try {
-        oldLines = (await git(["show", `${base}:${oldPath}`], cwd, signal)).split("\n");
-      } catch {
-        continue;
-      }
-      const ranges = file.status === "deleted" ? [[1, oldLines.length] as [number, number]] : file.oldRanges;
-      const removed = removedDefinitions(oldLines, ranges, file.language, await definitionsAtBase(file));
+      const baseLines = await oldLines(oldPath);
+      if (!baseLines) continue;
+      const ranges = file.status === "deleted" ? [[1, baseLines.length] as [number, number]] : file.oldRanges;
+      const removed = removedDefinitions(baseLines, ranges, file.language, await definitionsAtBase(file));
       if (!removed.length) continue;
       const found = await collectorFor(oldPath).catch(() => undefined);
       if (!found) continue;

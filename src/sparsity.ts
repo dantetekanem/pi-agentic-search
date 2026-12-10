@@ -1098,12 +1098,14 @@ interface SearchStatus {
   complete: boolean;
 }
 
+const RG_THREADS = "2";
+
 async function rgJson(args: string[], cwd: string, budget: Budget, signal?: AbortSignal, status?: SearchStatus): Promise<RgHit[]> {
   if (!budget.spend()) {
     if (status) status.complete = false;
     return [];
   }
-  const full = ["--json", "--line-number", "--color=never", "--hidden"];
+  const full = ["--json", "--line-number", "--color=never", "--hidden", "-j", RG_THREADS];
   addRgExcludes(full);
   full.push(...args);
 
@@ -1136,11 +1138,11 @@ async function rgJson(args: string[], cwd: string, budget: Budget, signal?: Abor
   return hits;
 }
 
-async function rgFiles(glob: string, root: string, cwd: string, budget: Budget, signal?: AbortSignal): Promise<string[]> {
+async function rgAllFiles(root: string, cwd: string, budget: Budget, signal?: AbortSignal): Promise<string[]> {
   if (!budget.spend()) return [];
-  const args = ["--files", "--hidden", "--color=never"];
+  const args = ["--files", "--hidden", "--color=never", "-j", RG_THREADS];
   addRgExcludes(args);
-  args.push("--glob", glob, root);
+  args.push(root);
   const output = await new Promise<string>((resolvePromise) => {
     execFile("rg", args, { cwd, encoding: "utf8", maxBuffer: 20 * 1024 * 1024, signal, timeout: RG_CALL_TIMEOUT_MS }, (_error, stdout) => {
       resolvePromise(String(stdout ?? ""));
@@ -1353,23 +1355,39 @@ export class Collector {
     this.revisionFiles.add(this.displayPath(absolute));
   }
 
-  /** Ripgrep over the checkout, except that files served from a revision are matched against that revision's lines. */
+  /** Ripgrep over the checkout, except that files served from a revision or individual files are matched in memory. */
   private async search(spec: SearchSpec, signal?: AbortSignal, status?: SearchStatus): Promise<RgHit[]> {
-    if (this.budget.exhausted) {
+    if (this.budget.exhausted || signal?.aborted) {
       if (status) status.complete = false;
       return [];
     }
     const hits: RgHit[] = [];
+    const patterns = spec.patterns.map((pattern) => new RegExp(pattern));
 
     const onDisk = spec.paths.filter((entry) => !this.revisionFiles.has(normalizeRepoRelativePath(entry)));
-    if (onDisk.length) {
+    const filePaths: string[] = [];
+    const dirPaths: string[] = [];
+    for (const entry of onDisk) {
+      const absolute = this.absolutePath(entry);
+      if (this.files.has(absolute) || await fileExists(absolute)) filePaths.push(entry);
+      else dirPaths.push(entry);
+    }
+
+    for (const entry of uniqueValues(filePaths)) {
+      const normalized = normalizeRepoRelativePath(entry);
+      const lines = await this.lines(entry);
+      if (!lines) continue;
+      if (spec.language && !ofLanguage(normalized, spec.language) && scriptLanguage(normalized, lines[0]) !== spec.language) continue;
+      hits.push(...matchLines(normalized, lines, patterns, spec.maxCount));
+    }
+
+    if (dirPaths.length) {
       // A script with no file ending is of no ripgrep type: it is searched as a file named on its own.
-      const scripts = spec.language ? await this.scriptsIn(spec, onDisk) : [];
-      const checkoutHits = await rgJson(ripgrepArgs(spec, [...onDisk, ...scripts]), this.options.cwd, this.budget, signal, status);
+      const scripts = spec.language ? await this.scriptsIn(spec, dirPaths) : [];
+      const checkoutHits = await rgJson(ripgrepArgs(spec, [...dirPaths, ...scripts]), this.options.cwd, this.budget, signal, status);
       hits.push(...checkoutHits.filter((hit) => !this.revisionFiles.has(hit.path) && (!spec.language || ofLanguage(hit.path, spec.language) || scripts.includes(hit.path))));
     }
 
-    const patterns = spec.patterns.map((pattern) => new RegExp(pattern));
     for (const path of this.revisionFiles) {
       const lines = this.files.get(this.absolutePath(path)) ?? [];
       const script = spec.language !== undefined && scriptLanguage(path, lines[0]) === spec.language;
@@ -1380,6 +1398,7 @@ export class Collector {
   }
 
   private scripts?: Promise<Map<string, Language>>;
+  private rootFiles?: Promise<string[]>;
 
   /** This root's scripts of a search's language with no file ending, under its folders, and tests only when it wants tests. */
   private async scriptsIn(spec: SearchSpec, paths: string[]): Promise<string[]> {
@@ -1389,10 +1408,17 @@ export class Collector {
       language === spec.language && !scopes.includes(path) && scopes.some((scope) => underRoot(scope, path)) && !excludedFromSearch(path) && (!spec.testsOnly || isTestPath(path)) ? [path] : []);
   }
 
+  private async allRootFiles(signal?: AbortSignal): Promise<string[]> {
+    if (this.budget.exhausted || signal?.aborted) return [];
+    this.rootFiles ??= rgAllFiles(this.root, this.options.cwd, this.budget, signal);
+    return this.rootFiles;
+  }
+
   private async listFiles(glob: string, signal?: AbortSignal): Promise<string[]> {
     const matcher = globRegex(glob);
+    const onDisk = (await this.allRootFiles(signal)).filter((path) => matcher.test(path));
     const revision = [...this.revisionFiles].filter((path) => underRoot(this.root, path) && !excludedFromSearch(path) && matcher.test(path));
-    return uniqueValues([...(await rgFiles(glob, this.root, this.options.cwd, this.budget, signal)), ...revision]);
+    return uniqueValues([...onDisk, ...revision]);
   }
 
   async lines(path: string): Promise<string[] | undefined> {
@@ -1523,13 +1549,22 @@ export class Collector {
     return result;
   }
 
+  private readonly namespaceCache = new Map<string, boolean>();
+
   private async namespaceUnderRoot(namespace: string, fromPath: string, signal?: AbortSignal): Promise<boolean> {
     const cached = this.constantCache.get(JSON.stringify([fromPath, namespace]));
     if (cached) return cached.candidates.length > 0;
+    const nsCached = this.namespaceCache.get(namespace);
+    if (nsCached !== undefined) return nsCached;
     const files = await this.listFiles(`**/${camelToSnake(namespace)}{.rb,}`, signal);
-    if (files.length) return true;
+    if (files.length) {
+      this.namespaceCache.set(namespace, true);
+      return true;
+    }
     const hits = await this.search({ language: "ruby", maxCount: 1, patterns: [`^\\s*(class|module)\\s+(\\w+::)*${escapeRegex(namespace)}([^\\w]|$)`], paths: [this.root] }, signal);
-    return hits.length > 0;
+    const found = hits.length > 0;
+    if (!this.budget.exhausted && !signal?.aborted) this.namespaceCache.set(namespace, found);
+    return found;
   }
 
   private async resolveRubyConstantUncached(constant: string, fromPath: string, signal?: AbortSignal): Promise<ConstantResolution> {
@@ -1823,6 +1858,10 @@ export class Collector {
     const { sites, effects } = this.callSites(node, def, lines, facts);
     if (effects.length) node.effects = effects;
     const examined = [...sites].sort((a, b) => distance(a.line) - distance(b.line) || a.line - b.line);
+    if (depth >= this.options.maxDepth) {
+      for (const site of examined) this.frontier.push(`${node.id} → ${this.siteLabel(site)} (depth ${this.options.maxDepth})`);
+      return;
+    }
     const imports = node.language === "javascript" ? parseJsImports(lines.join("\n")) : new Map<string, JsImport>();
     type Pending = { site: CallSite; label: string; resolved: SiteResolution; order: number };
     const pending: Pending[] = [];
